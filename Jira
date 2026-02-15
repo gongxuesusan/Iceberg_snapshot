@@ -1,0 +1,168 @@
+## JIRA Ticket Draft — Publish Iceberg Snapshot IDs + Weekly Delta for Spark → MLflow
+
+**Title**
+Publish Iceberg snapshot IDs (current + previous) and weekly delta dataset for Spark-based MLflow ingestion
+
+**Type**
+Story / Task
+
+**Priority**
+<P2>
+
+**Owner**
+<Your Name>
+
+**Background / Context**
+Downstream training/feature jobs run in **Spark** and need a **reproducible** view of the Iceberg table for each MLflow run. Iceberg provides reproducibility via **snapshot IDs** (“read table VERSION AS OF snapshot_id”).
+
+The dataset is refreshed regularly (weekly). We need to provide MLflow/Spark with:
+
+1. the **current snapshot ID** (full dataset for that week), and
+2. a **delta dataset** representing changes since the previous snapshot, for incremental feature engineering / monitoring.
+
+**Problem Statement**
+
+* MLflow jobs require a snapshot ID to query Iceberg deterministically.
+* Data updates weekly; we need an automated, repeatable mechanism to:
+
+  * capture and publish `current_snapshot_id` and `previous_snapshot_id`
+  * generate a queryable **delta** between these two snapshots
+  * ensure reruns can reproduce the same data
+
+---
+
+## Task / Scope
+
+### A) Snapshot Registry (publication)
+
+Implement a Spark job/script that, after each weekly refresh:
+
+1. Reads the Iceberg metadata table `<catalog>.<namespace>.<table>.snapshots`
+2. Identifies:
+
+   * `current_snapshot_id` = latest committed snapshot
+   * `previous_snapshot_id` = snapshot immediately preceding the current one
+3. Publishes snapshot info to a stable location for MLflow to consume, e.g.:
+
+   * a small Iceberg “registry” table: `<catalog>.meta.snapshot_registry`
+   * or a JSON file under a known path: `.../snapshots/<table>/week=<yyyy-ww>/snapshot.json`
+
+**Published fields (minimum):**
+
+* `table` (fully qualified)
+* `week_id` (e.g., `2026-W07`)
+* `current_snapshot_id`
+* `previous_snapshot_id`
+* `current_committed_at`
+* `previous_committed_at`
+* `created_at` (publish time)
+
+### B) Weekly Delta Generation (Spark)
+
+Generate a **queryable delta dataset** between `previous_snapshot_id` and `current_snapshot_id` using Spark.
+
+**Preferred approach (Spark + Iceberg incremental scan if supported):**
+
+* Use Iceberg’s incremental read capability to read changes between snapshots, or
+* Fall back to a deterministic “diff” approach based on primary keys and/or event timestamps.
+
+**Delta output options (choose one):**
+
+1. Materialize a delta Iceberg table:
+
+   * `<catalog>.<namespace>.zitter_delta` partitioned by `week_id`
+2. Materialize a view (if governance allows) referencing time-travel queries
+3. Write delta files to a stable path and register as an external table (least preferred)
+
+**Delta definition must be explicit:**
+
+* Inserts only **or**
+* Inserts + updates (and how updates are represented—e.g., latest record per key)
+
+### C) Validation & Runbook
+
+* Add basic validation:
+
+  * snapshot IDs exist and are ordered by commit time
+  * full record counts for current snapshot
+  * delta record counts are non-negative and reasonable
+* Document how MLflow jobs should:
+
+  * read the snapshot registry for the given week
+  * query `VERSION AS OF current_snapshot_id`
+  * query/use the delta dataset
+
+---
+
+## Acceptance Criteria
+
+1. **Snapshot IDs are captured and published**
+
+   * For each weekly refresh, the process publishes:
+
+     * `current_snapshot_id` and `previous_snapshot_id`
+     * commit timestamps for each
+     * `week_id`
+   * Publication target is agreed and stable (registry table or JSON path).
+
+2. **Spark can query full snapshot deterministically**
+
+   * A provided example query works in Spark:
+
+     * `SELECT ... FROM <table> VERSION AS OF <current_snapshot_id>`
+
+3. **Delta dataset is produced and queryable**
+
+   * For a given `week_id`, downstream can access a delta dataset that corresponds to changes from `previous_snapshot_id` → `current_snapshot_id`.
+   * The delta semantics (inserts-only vs inserts+updates) are documented and implemented.
+
+4. **Reproducibility**
+
+   * Re-running the Spark query with the same snapshot IDs produces identical results.
+   * Re-running delta generation for the same `week_id` is idempotent (no duplicate partitions/rows).
+
+5. **Validation evidence**
+
+   * Provide a log or small report showing:
+
+     * snapshot IDs captured for a real refresh
+     * full snapshot count (current)
+     * delta count
+     * basic sanity checks passed
+
+6. **Documentation**
+
+   * A short runbook/README exists that explains:
+
+     * how snapshot IDs are retrieved (`<table>.snapshots`)
+     * where snapshot registry is stored
+     * how to run the job manually
+     * how MLflow should consume snapshot IDs and delta
+
+---
+
+## Implementation Notes (Spark-specific)
+
+* **List snapshots (Spark SQL):**
+
+  * `SELECT * FROM <catalog>.<ns>.<table>.snapshots ORDER BY committed_at DESC`
+* **Time travel read:**
+
+  * `SELECT * FROM <catalog>.<ns>.<table> VERSION AS OF <snapshot_id>`
+* **Snapshot expiration risk**
+
+  * Even if older snapshots are expired later, we should store snapshot IDs + week mapping in the registry so MLflow has an audit trail.
+
+---
+
+## Dependencies / Stakeholders
+
+* MLflow pipeline owner(s): <names>
+* Data pipeline owner(s): <names>
+* Iceberg platform/ops (snapshot retention policies): <names>
+
+**Questions to confirm**
+
+* Do we treat delta as **inserts only** or **inserts + updates**?
+* Is there a stable primary key to compute diffs if incremental scan is unavailable?
+* Preferred storage for snapshot registry: Iceberg table vs JSON file?
